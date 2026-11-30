@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, memo } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { Plus, X, Send, Clock, ChevronUp, ChevronDown, CornerDownLeft, Trash2, Keyboard, Terminal, Lock, Unlock, Radio, Bell, Clipboard, Copy, WifiOff, Columns2 } from 'lucide-react';
 
@@ -13,6 +13,7 @@ interface ColoredLine {
   text: string;
   color: string;
   bold: boolean;
+  rule?: boolean; // full-width separator, drawn as a line instead of wrapped text
 }
 
 const ACCENT = '#10b981';
@@ -45,19 +46,200 @@ const RE_WARN = /\b(warn(ing)?|WARN(ING)?|deprecated|DEPRECATED|caution)\b/i;
 const RE_SUCCESS = /\b(success|SUCCESS|✓|passed|PASSED|done|DONE|compiled|built|complete[d]?|installed|ok\b|OK\b)/i;
 const RE_PATH = /^(\/|~\/|\.\/|\.\.\/)/;
 const RE_TREE = /^\s*(├|└|│|─)/;
-const RE_DIFF_ADD = /^\+[^+]/;
-const RE_DIFF_DEL = /^-[^-]/;
+const RE_DIFF_ADD = /^\+(?:[^+\s]|\s{2,}|\t)/; // "+ item" is a bullet, not a diff line
+const RE_DIFF_DEL = /^-(?:[^-\s]|\s{2,}|\t)/;  // "- item" is a bullet, not a diff line
 const RE_COMMENT = /^\s*#(?!\!)/;
 
 // --- Terminal line colorizer ---
+// --- Styled screen (from server/screen.py via the iTerm2 Python API) ---
+interface Run { t: string; fg?: string | number; bg?: string | number; b?: 1; f?: 1; i?: 1; u?: 1; v?: 1 }
+interface ScreenRow { r: Run[]; w?: 1 }           // w: soft-wrapped, continues on next row
+interface Screen { lines: ScreenRow[]; cursor: { row: number; col: number } | null; cols: number }
+interface StyledLine { runs: Run[]; rule?: string; cursor?: number; sig: string } // rule: separator color; sig: identity for memo
+
+// xterm 256-color palette, ANSI 0-15 tuned for a dark background
+const ANSI16 = ['#3f3f46', '#f87171', '#4ade80', '#facc15', '#60a5fa', '#c084fc', '#22d3ee', '#d4d4d8',
+  '#71717a', '#fca5a5', '#86efac', '#fde047', '#93c5fd', '#d8b4fe', '#67e8f9', '#fafafa'];
+function paletteColor(n: number): string {
+  if (n < 16) return ANSI16[n];
+  if (n >= 232) { const g = 8 + (n - 232) * 10; return `rgb(${g},${g},${g})`; }
+  const c = n - 16, lv = [0, 95, 135, 175, 215, 255];
+  return `rgb(${lv[Math.floor(c / 36)]},${lv[Math.floor(c / 6) % 6]},${lv[c % 6]})`;
+}
+const TERM_FG = '#d4d4d8';
+const TERM_BG = '#0a0a0a';
+const resolveColor = (c: string | number | undefined, fallback: string) =>
+  c === undefined ? fallback : typeof c === 'number' ? paletteColor(c) : c;
+
+// Slice runs to the UTF-16 range [start, end)
+function sliceRuns(runs: Run[], start: number, end: number): Run[] {
+  const out: Run[] = [];
+  let pos = 0;
+  for (const run of runs) {
+    const a = Math.max(start, pos), b = Math.min(end, pos + run.t.length);
+    if (a < b) out.push({ ...run, t: run.t.slice(a - pos, b - pos) });
+    pos += run.t.length;
+  }
+  return out;
+}
+
+// Turn terminal rows into lines that read well on a phone: join soft-wrapped
+// rows (so the browser re-wraps them), trim width padding, collapse right-align
+// padding, draw separator rows as rules, and keep the cursor where it really is.
+function buildStyledLines(screen: Screen): StyledLine[] {
+  const out: StyledLine[] = [];
+  let runs: Run[] = [];
+  let len = 0;
+  let cursor: number | undefined;
+
+  const finish = () => {
+    const text = runs.map(r => r.t).join('');
+    if (cursor === undefined && RE_RULE.test(text)) {
+      const ruleRun = runs.find(r => r.t.trim());
+      const rule = resolveColor(ruleRun?.fg, '#3f3f46');
+      out.push({ runs: [], rule, sig: 'rule' + rule });
+    } else {
+      let end = text.replace(/\s+$/, '').length;
+      let start = 0;
+      const pad = /^ {24,}(?=\S)/.exec(text);
+      if (pad && (cursor === undefined || cursor >= pad[0].length)) start = pad[0].length - 2;
+      let lineRuns = sliceRuns(runs, start, Math.max(end, start));
+      let cur = cursor === undefined ? undefined : cursor - start;
+      if (cur !== undefined && cur >= end - start) {
+        // Cursor sits past the trimmed text (e.g. after "❯ "): pad up to it
+        lineRuns = sliceRuns(runs, start, Math.min(text.length, cursor! + 1));
+        const have = lineRuns.reduce((n, r) => n + r.t.length, 0);
+        if (have <= cur) lineRuns.push({ t: ' '.repeat(cur - have + 1) });
+        end = start + cur + 1;
+      }
+      lineRuns = lineRuns.map(r => RE_GLYPHS.test(r.t) ? { ...r, t: r.t.replace(RE_GLYPHS, ch => GLYPH_FALLBACKS[ch]) } : r);
+      out.push({ runs: lineRuns, cursor: cur, sig: JSON.stringify(lineRuns) + '|' + (cur ?? '') });
+    }
+    runs = []; len = 0; cursor = undefined;
+  };
+
+  screen.lines.forEach((row, i) => {
+    if (screen.cursor && screen.cursor.row === i) cursor = len + screen.cursor.col;
+    for (const run of row.r) { runs.push(run); len += run.t.length; }
+    if (!row.w) finish();
+  });
+  if (runs.length || cursor !== undefined) finish();
+  while (out.length && !out[out.length - 1].rule && out[out.length - 1].cursor === undefined
+    && !out[out.length - 1].runs.some(r => r.t.trim())) out.pop(); // blank rows below the prompt
+  return out;
+}
+
+function runStyle(run: Run): React.CSSProperties {
+  let fg = resolveColor(run.fg, TERM_FG);
+  let bg = run.bg === undefined ? undefined : resolveColor(run.bg, TERM_BG);
+  if (run.v) { const f = fg; fg = bg ?? TERM_BG; bg = f; }
+  return {
+    color: fg,
+    backgroundColor: bg,
+    fontWeight: run.b ? 600 : undefined,
+    fontStyle: run.i ? 'italic' : undefined,
+    textDecoration: run.u ? 'underline' : undefined,
+    opacity: run.f ? 0.55 : undefined,
+  };
+}
+
+// One terminal line. Memoized on its signature: while Claude's spinner ticks,
+// only the changed lines re-render instead of all ~500.
+const StyledLineView = memo(function StyledLineView({ line, newline, showCursor, cursorColor }: {
+  line: StyledLine; newline: boolean; showCursor: boolean; cursorColor: string;
+}) {
+  if (line.rule) {
+    return (
+      <span className="block" style={{
+        height: '1.7em', backgroundImage: `linear-gradient(${line.rule}, ${line.rule})`,
+        backgroundSize: '100% 1px', backgroundPosition: 'center', backgroundRepeat: 'no-repeat', opacity: 0.6,
+      }} />
+    );
+  }
+  const nl = newline ? '\n' : '';
+  if (!showCursor || line.cursor === undefined) {
+    return <span>{line.runs.map((r, j) => <span key={j} style={runStyle(r)}>{r.t}</span>)}{nl}</span>;
+  }
+  // Split the run under the cursor so that one cell can be highlighted
+  const c = line.cursor;
+  const parts: React.ReactNode[] = [];
+  let pos = 0;
+  line.runs.forEach((r, j) => {
+    const end = pos + r.t.length;
+    if (c >= pos && c < end) {
+      const k = c - pos;
+      if (k > 0) parts.push(<span key={`${j}a`} style={runStyle(r)}>{r.t.slice(0, k)}</span>);
+      parts.push(<span key={`${j}c`} style={{ ...runStyle(r), backgroundColor: cursorColor, color: TERM_BG, opacity: 1 }}>{r.t[k]}</span>);
+      if (k + 1 < r.t.length) parts.push(<span key={`${j}b`} style={runStyle(r)}>{r.t.slice(k + 1)}</span>);
+    } else {
+      parts.push(<span key={j} style={runStyle(r)}>{r.t}</span>);
+    }
+    pos = end;
+  });
+  return <span>{parts}{nl}</span>;
+}, (a, b) => a.line.sig === b.line.sig && a.newline === b.newline
+  && a.showCursor === b.showCursor && a.cursorColor === b.cursorColor);
+
+function StyledTerminal({ lines, showCursor, cursorColor }: { lines: StyledLine[]; showCursor: boolean; cursorColor: string }) {
+  return (
+    <>
+      {lines.map((line, i) => (
+        <StyledLineView
+          key={i}
+          line={line}
+          newline={i < lines.length - 1 && !lines[i + 1].rule}
+          showCursor={showCursor}
+          cursorColor={cursorColor}
+        />
+      ))}
+    </>
+  );
+}
+
+// Floating "back to live" pill shown while the user is scrolled up
+function JumpToLive({ onClick, color }: { onClick: () => void; color: string }) {
+  return (
+    <div className="sticky bottom-3 flex justify-end pr-3 pointer-events-none">
+      <button
+        onClick={(e) => { e.stopPropagation(); onClick(); }}
+        className="pointer-events-auto flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-bold tracking-wider shadow-lg active:scale-95 transition-transform"
+        style={{ color, borderColor: color + '60', backgroundColor: '#0a0a0aee' }}
+      >
+        <ChevronDown className="w-3.5 h-3.5" /> LIVE
+      </button>
+    </div>
+  );
+}
+
+// Separator rows (Claude Code draws them with ─ across the whole terminal width)
+const RE_RULE = /^\s*(?:[─━═╌┄┈]{8,}|-{20,}|={20,})\s*$/;
+// Glyphs from the Misc Technical block that many phone fonts lack (render as boxes)
+const GLYPH_FALLBACKS: Record<string, string> = { '⏵': '▸', '⏺': '●', '⎿': '└' };
+const RE_GLYPHS = /[⏵⏺⎿]/g;
+
+// Make terminal lines readable on a narrow screen: drop the trailing padding
+// the TUI adds to fill the terminal width, collapse the huge leading padding of
+// right-aligned notices, and swap unsupported glyphs.
+function normalizeLine(line: string): string {
+  return line
+    .replace(/\s+$/, '')
+    .replace(/^ {24,}(?=\S)/, '  ')
+    .replace(RE_GLYPHS, (ch) => GLYPH_FALLBACKS[ch]);
+}
+
 function colorizeLines(content: string): ColoredLine[] {
-  const lines = content.split('\n');
+  const lines = content.split('\n').map(normalizeLine);
   const result: ColoredLine[] = [];
   const lastIdx = lines.length - 1;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trimStart();
+
+    if (RE_RULE.test(line)) {
+      result.push({ text: '', color: '#3f3f46', bold: false, rule: true });
+      continue;
+    }
 
     // Current prompt (last non-empty line) — bright white
     if (i === lastIdx && trimmed) {
@@ -129,6 +311,11 @@ export default function App() {
   const [showMap, setShowMap] = useState(false);
   const [keyboardMode, setKeyboardMode] = useState(false);
   const [scrollLocked, setScrollLocked] = useState(false);
+  // "Following" = pinned to the bottom like a terminal. Scrolling up unpins and
+  // freezes the view (so new output doesn't move text you're reading) until you
+  // scroll back down or tap LIVE.
+  const [followPrimary, setFollowPrimary] = useState(true);
+  const [followSplit, setFollowSplit] = useState(true);
   const [broadcastMode, setBroadcastMode] = useState(false);
   const [broadcastTargets, setBroadcastTargets] = useState<Set<string>>(new Set());
   const [alertDone, setAlertDone] = useState(false);
@@ -157,11 +344,22 @@ export default function App() {
   const contentChangingRef = useRef(false);
   const alertTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const contentCacheRef = useRef<Map<string, string>>(new Map());
+  const screenCacheRef = useRef<Map<string, Screen>>(new Map());
+  const [, setScreenTick] = useState(0); // re-render when a visible session's screen changes
   const lastBgFetchRef = useRef(0);
   const splitSessionIdRef = useRef(splitSessionId);
   const focusedPaneRef = useRef(focusedPane);
   const splitWinIdRef = useRef(splitWinId);
   const splitTabIdRef = useRef(splitTabId);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // Auto-grow the command box with its content (capped by max-h in CSS)
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [command]);
 
   useEffect(() => { stateRef.current = state; }, [state]);
   useEffect(() => { winIdRef.current = selectedWinId; }, [selectedWinId]);
@@ -174,6 +372,21 @@ export default function App() {
   // Colorized terminal lines (memoized)
   const coloredLines = useMemo(() => colorizeLines(content), [content]);
   const splitColoredLines = useMemo(() => colorizeLines(splitContent), [splitContent]);
+  const primarySid = state.find(w => w.id === selectedWinId)?.tabs.find(t => t.id === selectedTabId)?.sessions[0]?.id;
+  const primaryScreen = primarySid ? screenCacheRef.current.get(primarySid) : undefined;
+  const splitScreen = splitSessionId ? screenCacheRef.current.get(splitSessionId) : undefined;
+  const styledLines = useMemo(() => primaryScreen ? buildStyledLines(primaryScreen) : null, [primaryScreen]);
+  const splitStyledLines = useMemo(() => splitScreen ? buildStyledLines(splitScreen) : null, [splitScreen]);
+
+  // While scrolled up, keep rendering the snapshot from when the user left the bottom
+  const primaryViewRef = useRef({ styledLines, coloredLines, content });
+  const splitViewRef = useRef({ styledLines: splitStyledLines, coloredLines: splitColoredLines, content: splitContent });
+  if (followPrimary) primaryViewRef.current = { styledLines, coloredLines, content };
+  if (followSplit) splitViewRef.current = { styledLines: splitStyledLines, coloredLines: splitColoredLines, content: splitContent };
+  const pv = primaryViewRef.current;
+  const sv = splitViewRef.current;
+  useEffect(() => { setFollowPrimary(true); }, [primarySid]);
+  useEffect(() => { setFollowSplit(true); }, [splitSessionId]);
 
   // --- Socket init ---
   useEffect(() => {
@@ -253,9 +466,15 @@ export default function App() {
       }
     });
 
-    s.on('content', (data: { sessionId?: string; content: string }) => {
+    s.on('content', (data: { sessionId?: string; content: string; screen?: Screen }) => {
       if (data.sessionId) {
         contentCacheRef.current.set(data.sessionId, data.content);
+        if (data.screen) {
+          screenCacheRef.current.set(data.sessionId, data.screen);
+          const aw = stateRef.current.find(w => w.id === winIdRef.current);
+          const asid = aw?.tabs.find(t => t.id === tabIdRef.current)?.sessions[0]?.id;
+          if (data.sessionId === asid || data.sessionId === splitSessionIdRef.current) setScreenTick(t => t + 1);
+        }
         // Update split pane if this is the split session
         if (data.sessionId === splitSessionIdRef.current) {
           setSplitContent(data.content);
@@ -300,13 +519,20 @@ export default function App() {
 
   // Auto-scroll terminal to bottom (unless scroll-locked)
   useEffect(() => {
-    if (!scrollLocked && contentRef.current) {
+    if (!scrollLocked && followPrimary && contentRef.current) {
       contentRef.current.scrollTop = contentRef.current.scrollHeight;
     }
-    if (!scrollLocked && splitContentRef.current) {
+    if (!scrollLocked && followSplit && splitContentRef.current) {
       splitContentRef.current.scrollTop = splitContentRef.current.scrollHeight;
     }
-  }, [content, splitContent, scrollLocked]);
+  }, [content, splitContent, styledLines, splitStyledLines, scrollLocked, followPrimary, followSplit]);
+
+  const isAtBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+  const jumpToLive = (pane: 'primary' | 'split') => {
+    const el = pane === 'primary' ? contentRef.current : splitContentRef.current;
+    (pane === 'primary' ? setFollowPrimary : setFollowSplit)(true);
+    if (el) el.scrollTop = el.scrollHeight;
+  };
 
   // Long-running command alert: if content was changing and stops for 4s, vibrate
   useEffect(() => {
@@ -335,7 +561,12 @@ export default function App() {
 
   // --- Handlers ---
   const handleSend = () => {
-    if (!command.trim() || !socketRef.current) return;
+    if (!socketRef.current) return;
+    if (!command.trim()) {
+      if (!broadcastMode) socketRef.current.emit('sendKeys', { sessionId: getActiveSessionId(), keys: '\r' });
+      setCommand('');
+      return;
+    }
     // Save to history
     const h = historyRef.current;
     if (h[h.length - 1] !== command.trim()) h.push(command.trim());
@@ -858,7 +1089,8 @@ export default function App() {
         {/* Primary pane */}
         <div
           ref={contentRef}
-          className="overflow-auto relative min-h-0 min-w-0"
+          className="overflow-auto overscroll-contain relative min-h-0 min-w-0"
+          onScroll={(e) => { const f = isAtBottom(e.currentTarget); if (f !== followPrimary) setFollowPrimary(f); }}
           onClick={() => splitMode && setFocusedPane('primary')}
           style={{
             borderLeft: `3px solid ${splitMode && focusedPane === 'primary' ? ACCENT : ACCENT + '30'}`,
@@ -869,16 +1101,13 @@ export default function App() {
               : { flex: 1 }),
           }}
         >
-          {content ? (
+          {pv.styledLines ? (
             <pre className="p-4 text-[12px] leading-[1.7] whitespace-pre-wrap break-words">
-              {coloredLines.map((line, i) => (
-                <span key={i}>
-                  <span style={{ color: line.color, fontWeight: line.bold ? 600 : 400 }}>
-                    {line.text}
-                  </span>
-                  {i < coloredLines.length - 1 ? '\n' : ''}
-                </span>
-              ))}
+              <StyledTerminal lines={pv.styledLines} showCursor={focusedPane === 'primary'} cursorColor={ACCENT} />
+            </pre>
+          ) : pv.content ? (
+            <pre className="p-4 text-[12px] leading-[1.7] whitespace-pre-wrap break-words">
+              <TerminalLines lines={pv.coloredLines} />
               {focusedPane === 'primary' && <span className="cursor-blink" style={{ color: ACCENT }}>█</span>}
             </pre>
           ) : (
@@ -887,6 +1116,7 @@ export default function App() {
               <span className="text-[11px] text-zinc-700 tracking-wider">WAITING FOR OUTPUT</span>
             </div>
           )}
+          {!followPrimary && <JumpToLive onClick={() => jumpToLive('primary')} color={ACCENT} />}
         </div>
 
         {/* Drag divider */}
@@ -969,19 +1199,17 @@ export default function App() {
             </div>
             <div
               ref={splitContentRef}
-              className="flex-1 overflow-auto relative min-h-0 min-w-0"
+              className="flex-1 overflow-auto overscroll-contain relative min-h-0 min-w-0"
+              onScroll={(e) => { const f = isAtBottom(e.currentTarget); if (f !== followSplit) setFollowSplit(f); }}
               style={{ borderLeft: `3px solid ${focusedPane === 'split' ? '#38bdf8' : '#38bdf830'}` }}
             >
-              {splitContent ? (
+              {sv.styledLines ? (
                 <pre className="p-4 text-[12px] leading-[1.7] whitespace-pre-wrap break-words">
-                  {splitColoredLines.map((line, i) => (
-                    <span key={i}>
-                      <span style={{ color: line.color, fontWeight: line.bold ? 600 : 400 }}>
-                        {line.text}
-                      </span>
-                      {i < splitColoredLines.length - 1 ? '\n' : ''}
-                    </span>
-                  ))}
+                  <StyledTerminal lines={sv.styledLines} showCursor={focusedPane === 'split'} cursorColor="#38bdf8" />
+                </pre>
+              ) : sv.content ? (
+                <pre className="p-4 text-[12px] leading-[1.7] whitespace-pre-wrap break-words">
+                  <TerminalLines lines={sv.coloredLines} />
                   {focusedPane === 'split' && <span className="cursor-blink" style={{ color: '#38bdf8' }}>█</span>}
                 </pre>
               ) : (
@@ -989,6 +1217,7 @@ export default function App() {
                   <span className="text-[11px] text-zinc-700 tracking-wider">SELECT A SESSION</span>
                 </div>
               )}
+              {!followSplit && <JumpToLive onClick={() => jumpToLive('split')} color="#38bdf8" />}
             </div>
           </div>
         )}
@@ -996,20 +1225,21 @@ export default function App() {
 
       {/* ── Quick Actions ── */}
       <div className={`flex items-center gap-1.5 bg-zinc-950/60 border-t border-zinc-800/40 flex-shrink-0 overflow-x-auto no-scrollbar ${isLandscape ? 'px-2 py-1' : 'px-3 py-2'}`}>
-        <QuickBtn label="ESC" onClick={() => sendSpecialKey('\\x1b')} color="#f87171" />
-        <QuickBtn label="^C" onClick={() => sendSpecialKey('\\x03')} color="#f87171" />
-        <QuickBtn label="^D" onClick={() => sendSpecialKey('\\x04')} color="#fbbf24" />
-        <QuickBtn label="^Z" onClick={() => sendSpecialKey('\\x1a')} color="#fbbf24" />
-        <QuickBtn label="^L" onClick={() => sendSpecialKey('\\x0c')} color="#38bdf8" />
+        <QuickBtn label="ESC" onClick={() => sendSpecialKey('\x1b')} color="#f87171" />
+        <QuickBtn label="^C" onClick={() => sendSpecialKey('\x03')} color="#f87171" />
+        <QuickBtn label="^D" onClick={() => sendSpecialKey('\x04')} color="#fbbf24" />
+        <QuickBtn label="^Z" onClick={() => sendSpecialKey('\x1a')} color="#fbbf24" />
+        <QuickBtn label="^L" onClick={() => sendSpecialKey('\x0c')} color="#38bdf8" />
         <div className="w-px h-5 bg-zinc-800 mx-1 flex-shrink-0" />
-        <QuickBtn icon={<ChevronUp className="w-3.5 h-3.5" />} onClick={() => sendSpecialKey('\\x1b[A')} color="#a78bfa" />
-        <QuickBtn icon={<ChevronDown className="w-3.5 h-3.5" />} onClick={() => sendSpecialKey('\\x1b[B')} color="#a78bfa" />
-        <QuickBtn label="TAB" onClick={() => sendSpecialKey('\\t')} color="#818cf8" />
-        <QuickBtn icon={<CornerDownLeft className="w-3.5 h-3.5" />} onClick={() => sendSpecialKey('\\n')} color="#34d399" />
+        <QuickBtn icon={<ChevronUp className="w-3.5 h-3.5" />} onClick={() => sendSpecialKey('\x1b[A')} color="#a78bfa" />
+        <QuickBtn icon={<ChevronDown className="w-3.5 h-3.5" />} onClick={() => sendSpecialKey('\x1b[B')} color="#a78bfa" />
+        <QuickBtn label="TAB" onClick={() => sendSpecialKey('\t')} color="#818cf8" />
+        <QuickBtn label="⇧TAB" onClick={() => sendSpecialKey('\x1b[Z')} color="#818cf8" />
+        <QuickBtn icon={<CornerDownLeft className="w-3.5 h-3.5" />} onClick={() => sendSpecialKey('\r')} color="#34d399" />
         <div className="w-px h-5 bg-zinc-800 mx-1 flex-shrink-0" />
         <QuickBtn icon={<Clipboard className="w-3.5 h-3.5" />} onClick={handlePaste} color="#38bdf8" />
         <QuickBtn icon={<Copy className="w-3.5 h-3.5" />} onClick={handleCopy} color="#71717a" />
-        <QuickBtn icon={<Trash2 className="w-3.5 h-3.5" />} onClick={() => sendSpecialKey('\\x15')} color="#fb7185" />
+        <QuickBtn icon={<Trash2 className="w-3.5 h-3.5" />} onClick={() => sendSpecialKey('\x15')} color="#fb7185" />
       </div>
 
       {/* ── Command Input / Virtual Keyboard ── */}
@@ -1035,14 +1265,18 @@ export default function App() {
               <span className="text-[14px] font-bold flex-shrink-0" style={{ color: broadcastMode ? BROADCAST_COLOR : ACCENT }}>
                 {broadcastMode ? '>' : '$'}
               </span>
-              <input
-                type="text"
-                className="flex-1 bg-transparent border-none outline-none text-[14px] text-zinc-100 placeholder:text-zinc-700 font-mono min-h-[42px]"
-                placeholder={broadcastMode ? `broadcast to ${broadcastTargets.size}...` : 'command...'}
+              <textarea
+                ref={inputRef}
+                rows={1}
+                className="flex-1 bg-transparent border-none outline-none resize-none text-[14px] leading-[20px] text-zinc-100 placeholder:text-zinc-700 font-mono py-[11px] max-h-[140px]"
+                placeholder={broadcastMode ? `broadcast to ${broadcastTargets.size}...` : 'command or prompt...'}
                 value={command}
                 onChange={(e) => { setCommand(e.target.value); historyIdxRef.current = -1; }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleSend();
+                  if (e.nativeEvent.isComposing) return;
+                  // Enter sends; Shift+Enter (hardware keyboard) or pasted text keeps newlines
+                  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); }
+                  else if (command.includes('\n')) return; // let arrows move the caret in multi-line text
                   else if (e.key === 'ArrowUp') { e.preventDefault(); handleHistoryNav('up'); }
                   else if (e.key === 'ArrowDown') { e.preventDefault(); handleHistoryNav('down'); }
                 }}
@@ -1054,6 +1288,7 @@ export default function App() {
               <button
                 onClick={handleSend}
                 disabled={!command.trim() || !connected}
+                title="Send (Enter on an empty box sends a bare Enter)"
                 className="w-10 h-10 flex items-center justify-center rounded-xl transition-all active:scale-90 disabled:opacity-20 flex-shrink-0"
                 style={{
                   backgroundColor: command.trim() ? (broadcastMode ? BROADCAST_COLOR : ACCENT) : '#27272a',
@@ -1107,6 +1342,33 @@ function QuickBtn({ label, icon, onClick, color }: {
     >
       {icon || <span className="text-[11px] font-bold tracking-wide">{label}</span>}
     </button>
+  );
+}
+
+function TerminalLines({ lines }: { lines: ColoredLine[] }) {
+  return (
+    <>
+      {lines.map((line, i) => line.rule ? (
+        <span
+          key={i}
+          className="block"
+          style={{
+            height: '1.7em',
+            backgroundImage: `linear-gradient(${line.color}, ${line.color})`,
+            backgroundSize: '100% 1px',
+            backgroundPosition: 'center',
+            backgroundRepeat: 'no-repeat',
+          }}
+        />
+      ) : (
+        <span key={i}>
+          <span style={{ color: line.color, fontWeight: line.bold ? 600 : 400 }}>
+            {line.text}
+          </span>
+          {i < lines.length - 1 && !lines[i + 1]?.rule ? '\n' : ''}
+        </span>
+      ))}
+    </>
   );
 }
 
@@ -1180,7 +1442,7 @@ function VirtualKeyboard({ onKey, onExit }: { onKey: (key: string) => void; onEx
           ))}
           {ri === 2 && (
             <button
-              onClick={() => onKey('\\x7f')}
+              onClick={() => onKey('\x7f')}
               className="flex items-center justify-center h-[38px] px-3 rounded-md border border-zinc-700/50 bg-zinc-800/60 text-[11px] font-bold text-zinc-400 transition-all active:scale-90 active:bg-zinc-700"
             >
               DEL
@@ -1222,7 +1484,7 @@ function VirtualKeyboard({ onKey, onExit }: { onKey: (key: string) => void; onEx
           className="flex items-center justify-center w-[30px] h-[38px] rounded-md border border-zinc-700/50 bg-zinc-800/60 text-[13px] font-semibold text-zinc-200 transition-all active:scale-90"
         >.</button>
         <button
-          onClick={() => onKey('\\n')}
+          onClick={() => onKey('\r')}
           className="flex items-center justify-center h-[38px] px-3 rounded-md border transition-all active:scale-90"
           style={{ borderColor: ACCENT + '50', backgroundColor: ACCENT + '15', color: ACCENT }}
         >

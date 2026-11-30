@@ -3,12 +3,15 @@ const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const iterm = require('./iterm');
+const { getScreen, screenToText } = require('./screen');
 
 const app = express();
 app.use(cors());
 
 const server = http.createServer(app);
 const io = new Server(server, {
+    // Styled screens are repetitive JSON; compression cuts them to a fraction
+    perMessageDeflate: { threshold: 1024 },
     cors: {
         origin: "*",
         methods: ["GET", "POST"]
@@ -42,6 +45,14 @@ const TAB_COLORS = [
     cachedScreenSize = await iterm.getScreenSize();
     console.log('Screen size:', cachedScreenSize);
 })();
+
+// Content for one session: styled screen via the iTerm2 Python API when
+// available (colors, dim text, real cursor), else AppleScript plain text.
+async function readSession(sessionId) {
+    const screen = await getScreen(sessionId);
+    if (screen) return { content: screenToText(screen), screen };
+    return { content: await iterm.getContent(sessionId) };
+}
 
 // Extract active session from state
 function updateActiveSession(state) {
@@ -132,8 +143,8 @@ io.on('connection', (socket) => {
 
     socket.on('getContent', async ({ sessionId }) => {
         try {
-            const content = await iterm.getContent(sessionId);
-            if (content) socket.emit('content', { sessionId, content });
+            const data = await readSession(sessionId);
+            if (data.content || data.screen) socket.emit('content', { sessionId, ...data });
         } catch (err) {
             console.error('GetContent error:', err);
         }
@@ -141,12 +152,9 @@ io.on('connection', (socket) => {
 
     socket.on('getAllContent', async ({ sessionIds }) => {
         try {
-            const results = await Promise.all(sessionIds.map(async (sid) => {
-                const content = await iterm.getContent(sid);
-                return { sessionId: sid, content };
-            }));
+            const results = await Promise.all(sessionIds.map(async (sid) => ({ sessionId: sid, ...(await readSession(sid)) })));
             for (const r of results) {
-                if (r.content) socket.emit('content', { sessionId: r.sessionId, content: r.content });
+                if (r.content || r.screen) socket.emit('content', r);
             }
         } catch (err) {
             console.error('GetAllContent error:', err);
@@ -207,15 +215,17 @@ io.on('connection', (socket) => {
     });
 });
 
-let lastContent = '';
+let lastPayload = '';
 
 const streamContent = async () => {
     if (clients.size > 0) {
         try {
-            const content = await iterm.getContent(activeSessionId);
-            if (content && content !== lastContent) {
-                lastContent = content;
-                io.emit('content', { sessionId: activeSessionId, content });
+            const data = await readSession(activeSessionId);
+            // Compare the whole payload: cursor moves and color changes matter too
+            const key = JSON.stringify(data.screen || data.content);
+            if ((data.content || data.screen) && key !== lastPayload) {
+                lastPayload = key;
+                io.emit('content', { sessionId: activeSessionId, ...data });
             }
         } catch (err) {}
     }

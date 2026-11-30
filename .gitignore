@@ -5,3 +5,5 @@ dist/
 .iterm-server.log
 *.log
 bun.lock
+server/.venv/
+__pycache__/

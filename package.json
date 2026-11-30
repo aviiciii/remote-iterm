@@ -1,6 +1,6 @@
 {
   "name": "remote-iterm",
-  "version": "1.0.1",
+  "version": "1.0.5",
   "description": "Control iTerm2 from your phone over local network",
   "bin": {
     "remote-iterm": "iterm-server"

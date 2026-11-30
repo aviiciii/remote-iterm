@@ -1,38 +1,121 @@
 #!/bin/bash
 # Remote iTerm — server (7291) + client dev (7292)
+# Usage: remote-iterm [start|stop|restart|status|logs]
 
 SOURCE="$0"
-while [ -L "$SOURCE" ]; do SOURCE="$(readlink "$SOURCE")"; done
-DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
-
-# Handle global installation: if we're in node_modules/.bin, go up to the package root
-if [[ "$DIR" == *"node_modules"* ]]; then
-  DIR="$(cd "$DIR/../../remote-iterm" && pwd)"
-fi
+while [ -L "$SOURCE" ]; do
+  LINK_DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$LINK_DIR/$SOURCE"
+done
+# -P resolves symlinked dirs (e.g. npm link) to the real repo path
+DIR="$(cd "$(dirname "$SOURCE")" && pwd -P)"
 
 PIDFILE="$DIR/.iterm-server.pid"
 LOGFILE="$DIR/.iterm-server.log"
+
+SERVER_PORT=7291
+CLIENT_PORT=7292
 
 get_local_ip() {
   ipconfig getifaddr en0 2>/dev/null || echo "localhost"
 }
 
+# MagicDNS name of this Mac if Tailscale is up (empty otherwise). Reachable from
+# the phone even when it's off the LAN or its Tailscale VPN hides LAN routes.
+# client/vite.config.ts allows any *.ts.net host.
+get_tailscale_host() {
+  command -v tailscale >/dev/null 2>&1 || return 0
+  tailscale status --json 2>/dev/null | node -e '
+    let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
+      try { const j = JSON.parse(s); if (j.BackendState === "Running" && j.Self.DNSName) console.log(j.Self.DNSName.replace(/\.$/, "")); } catch {}
+    });' 2>/dev/null
+}
+
+# PIDs from the pidfile that are still alive
+pidfile_pids() {
+  [ -f "$PIDFILE" ] || return 0
+  for pid in $(cat "$PIDFILE"); do
+    kill -0 "$pid" 2>/dev/null && echo "$pid"
+  done
+}
+
+# PIDs listening on our ports whose working dir is inside this repo. Catches
+# processes orphaned by older versions of this script (stale or missing pidfile).
+port_pids() {
+  for pid in $(lsof -ti "tcp:$SERVER_PORT,$CLIENT_PORT" -sTCP:LISTEN 2>/dev/null | sort -u); do
+    cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
+    [[ "$cwd" == "$DIR"* ]] && echo "$pid"
+  done
+}
+
+our_pids() {
+  { pidfile_pids; port_pids; } | sort -u
+}
+
+do_status() {
+  local pids
+  pids="$(our_pids | tr '\n' ' ')"
+  if [ -n "${pids// }" ]; then
+    echo "  Running (pids: ${pids% })"
+    echo "  Local:    http://localhost:$CLIENT_PORT"
+    echo "  Network:  http://$(get_local_ip):$CLIENT_PORT"
+    TS_HOST=$(get_tailscale_host)
+    [ -n "$TS_HOST" ] && echo "  Tailscale: http://$TS_HOST:$CLIENT_PORT"
+    echo "  Log:      $LOGFILE"
+  else
+    echo "  Not running"
+    return 1
+  fi
+}
+
+# One-time setup of the Python venv for server/screen.py (styled screen + real
+# cursor via the iTerm2 Python API). If it fails, the server uses plain text.
+ensure_screen_env() {
+  local venv="$DIR/server/.venv"
+  "$venv/bin/python" -c "import iterm2" 2>/dev/null && return 0
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "  python3 not found: plain-text mode"
+    return 0
+  fi
+  echo "  Setting up the styled-screen helper (one-time)..."
+  if ! { python3 -m venv "$venv" && "$venv/bin/pip" install -q -r "$DIR/server/requirements.txt"; } >> "$LOGFILE" 2>&1; then
+    echo "  Helper setup failed (see $LOGFILE): plain-text mode"
+  fi
+}
+
 do_start() {
-  if [ -f "$PIDFILE" ] && kill -0 $(head -1 "$PIDFILE" 2>/dev/null) 2>/dev/null; then
-    echo "  Already running"
+  if [ -n "$(our_pids)" ]; then
+    echo "  Already running (use: remote-iterm restart)"
+    return 1
+  fi
+  local busy
+  busy="$(lsof -ti "tcp:$SERVER_PORT,$CLIENT_PORT" -sTCP:LISTEN 2>/dev/null | sort -u | tr '\n' ' ')"
+  if [ -n "${busy// }" ]; then
+    echo "  Port $SERVER_PORT/$CLIENT_PORT is used by another process (pid: ${busy% })"
+    echo "  Check with: lsof -i tcp:$SERVER_PORT,$CLIENT_PORT"
     return 1
   fi
 
-  cd "$DIR/server" && node index.js >> "$LOGFILE" 2>&1 &
+  ensure_screen_env
+
+  # `exec` makes $! the real node/vite PID (not a wrapper subshell or npx),
+  # so stop can kill exactly what start launched.
+  (cd "$DIR/server" && exec node index.js) >> "$LOGFILE" 2>&1 &
   SERVER_PID=$!
 
-  cd "$DIR/client" && npx vite --host --port 7292 >> "$LOGFILE" 2>&1 &
+  (cd "$DIR/client" && exec ./node_modules/.bin/vite --host --port "$CLIENT_PORT") >> "$LOGFILE" 2>&1 &
   CLIENT_PID=$!
 
   echo "$SERVER_PID $CLIENT_PID" > "$PIDFILE"
 
   IP=$(get_local_ip)
-  URL="http://${IP}:7292"
+  LAN_URL="http://${IP}:$CLIENT_PORT"
+  TS_HOST=$(get_tailscale_host)
+  TS_URL=""
+  [ -n "$TS_HOST" ] && TS_URL="http://${TS_HOST}:$CLIENT_PORT"
+  # QR points at Tailscale when available (works on or off the Wi-Fi)
+  URL="${TS_URL:-$LAN_URL}"
   node -e "
     require('$DIR/server/node_modules/qrcode-terminal').generate('$URL', {small: true}, function(qr) {
       var lines = qr.split('\n').filter(Boolean);
@@ -40,10 +123,11 @@ do_start() {
         '',
         '  Remote iTerm',
         '',
-        '  Local:    http://localhost:7292',
-        '  Network:  $URL',
+        '  Local:    http://localhost:$CLIENT_PORT',
+        '  Network:  $LAN_URL',
+        ...('$TS_URL' ? ['  Tailscale: $TS_URL'] : []),
         '',
-        '  Scan QR from your phone',
+        '  Scan QR from your phone' + ('$TS_URL' ? ' (Tailscale)' : ''),
       ];
       var max = Math.max(lines.length, info.length);
       var out = '';
@@ -58,15 +142,21 @@ do_start() {
 }
 
 do_stop() {
-  if [ ! -f "$PIDFILE" ]; then
+  local pids
+  pids="$(our_pids)"
+  if [ -z "$pids" ]; then
+    rm -f "$PIDFILE"
     echo "  Not running"
     return 1
   fi
-  read -r PIDS < "$PIDFILE"
-  kill $PIDS 2>/dev/null
-  for pid in $PIDS; do
-    pkill -P "$pid" 2>/dev/null
+  kill $pids 2>/dev/null
+  # Wait up to ~3s for a clean exit, then force-kill whatever is left
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    pids="$(for p in $pids; do kill -0 "$p" 2>/dev/null && echo "$p"; done)"
+    [ -z "$pids" ] && break
+    sleep 0.2
   done
+  [ -n "$pids" ] && kill -9 $pids 2>/dev/null
   rm -f "$PIDFILE"
   echo "  Stopped"
 }
@@ -74,6 +164,8 @@ do_stop() {
 case "${1:-start}" in
   start)   do_start ;;
   stop)    do_stop ;;
-  restart) do_stop; sleep 1; do_start ;;
-  *)       echo "Usage: iterm-server [start|stop|restart]" ;;
+  restart) do_stop >/dev/null; do_start ;;
+  status)  do_status ;;
+  logs)    tail -n 50 -f "$LOGFILE" ;;
+  *)       echo "Usage: remote-iterm [start|stop|restart|status|logs]"; exit 1 ;;
 esac

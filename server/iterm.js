@@ -1,8 +1,11 @@
-const { exec } = require('child_process');
+const { execFile } = require('child_process');
 
-const runAppleScript = (script) => {
+// Run an AppleScript. Dynamic values (session ids, commands, keys) are passed
+// as argv instead of being spliced into the script source, so quotes,
+// backslashes and raw control bytes (ESC, ^C, CR...) reach iTerm untouched.
+const runAppleScript = (script, args = []) => {
     return new Promise((resolve, reject) => {
-        exec(`osascript -e '${script.replace(/'/g, "'\\''")}'`, (error, stdout, stderr) => {
+        execFile('osascript', ['-e', script, ...args.map(String)], { maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
             if (error) {
                 reject(error);
                 return;
@@ -11,6 +14,35 @@ const runAppleScript = (script) => {
         });
     });
 };
+
+// Script that looks up the session whose id is argv[1] (bound as `s`) and runs
+// `body` on it. If no session matches, `fallback` runs instead.
+const withSession = (body, fallback = '') => `
+on run argv
+    set sid to item 1 of argv
+    tell application "iTerm"
+        try
+            repeat with w in windows
+                repeat with t in tabs of w
+                    repeat with s in sessions of t
+                        if ((id of s) as string) is sid then
+                            ${body}
+                        end if
+                    end repeat
+                end repeat
+            end repeat
+        on error
+        end try
+        ${fallback}
+    end tell
+end run`;
+
+const sid = (sessionId) => (sessionId && sessionId !== 'undefined') ? String(sessionId) : '';
+
+// Delay between typing text and pressing Enter. Claude Code (and other TUIs)
+// treat a large chunk that ends in CR as a paste and keep the CR as a newline,
+// so Enter has to arrive as a separate write.
+const SUBMIT_DELAY = 0.15;
 
 const iterm = {
     // Get all windows, tabs, and sessions
@@ -74,95 +106,57 @@ const iterm = {
 
     // Get content of a specific session (truncated for performance)
     getContent: async (sessionId) => {
-        let script = '';
-        if (sessionId && sessionId !== 'undefined') {
-            script = `
-                tell application "iTerm"
-                    try
-                        repeat with w in windows
-                            repeat with t in tabs of w
-                                repeat with s in sessions of t
-                                    if ((id of s) as string) is "${sessionId}" then
-                                        set cont to contents of s
-                                        if (count of cont) > 5000 then
-                                            return text -5000 thru -1 of cont
-                                        else
-                                            return cont
-                                        end if
-                                    end if
-                                end repeat
-                            end repeat
-                        end repeat
-                    on error
-                    end try
-                    return contents of current session of current window
-                end tell
-            `;
-        } else {
-            script = `
-                tell application "iTerm"
-                    set cont to contents of current session of current window
-                    if (count of cont) > 5000 then
-                        return text -5000 thru -1 of cont
-                    else
-                        return cont
-                    end if
-                end tell
-            `;
-        }
-        
+        const truncate = `
+            if (count of cont) > 5000 then
+                return text -5000 thru -1 of cont
+            else
+                return cont
+            end if`;
+        const script = withSession(
+            `set cont to contents of s
+            ${truncate}`,
+            `set cont to contents of current session of current window
+            ${truncate}`
+        );
         try {
-            return await runAppleScript(script);
+            return await runAppleScript(script, [sid(sessionId)]);
         } catch (err) {
             return "";
         }
     },
 
+    // Type `command` into the session, then press Enter as a separate write.
     executeCommand: async (sessionId, command) => {
-        let script = '';
-        if (sessionId && sessionId !== 'undefined') {
-            script = `
-                tell application "iTerm"
-                    try
-                        repeat with w in windows
-                            repeat with t in tabs of w
-                                repeat with s in sessions of t
-                                    if ((id of s) as string) is "${sessionId}" then
-                                        tell s to write text "${command.replace(/"/g, '\\"')}"
-                                        return "OK"
-                                    end if
-                                end repeat
-                            end repeat
-                        end repeat
-                    on error
-                    end try
-                    tell current session of current window to write text "${command.replace(/"/g, '\\"')}"
-                end tell
-            `;
-        } else {
-            script = `tell application "iTerm" to tell current session of current window to write text "${command.replace(/"/g, '\\"')}"`;
-        }
-        return runAppleScript(script);
+        const typeAndSubmit = (target) => `
+            tell ${target} to write text (item 2 of argv) newline NO
+            delay ${SUBMIT_DELAY}
+            tell ${target} to write text (character id 13) newline NO
+            return "OK"`;
+        const script = withSession(typeAndSubmit('s'), typeAndSubmit('current session of current window'));
+        return runAppleScript(script, [sid(sessionId), String(command)]);
     },
 
     newTab: async (windowId) => {
         if (windowId) {
             const script = `
-                tell application "iTerm"
-                    repeat with w in windows
-                        if ((id of w) as string) is "${windowId}" then
-                            tell w to create tab with default profile
-                            exit repeat
-                        end if
-                    end repeat
-                end tell
+                on run argv
+                    tell application "iTerm"
+                        repeat with w in windows
+                            if ((id of w) as string) is (item 1 of argv) then
+                                tell w to create tab with default profile
+                                exit repeat
+                            end if
+                        end repeat
+                    end tell
+                end run
             `;
-            return runAppleScript(script);
+            return runAppleScript(script, [windowId]);
         }
         return runAppleScript(`tell application "iTerm" to tell current window to create tab with default profile`);
     },
 
     switchTab: async (direction) => {
+        direction = direction === 'prev' ? 'prev' : 'next';
         const script = `
             tell application "iTerm"
                 tell current window
@@ -199,66 +193,44 @@ const iterm = {
     focus: async (windowId, tabIndex) => {
         if (!windowId) return;
         const script = `
-            tell application "iTerm"
-                activate
-                repeat with w in windows
-                    if ((id of w) as string) is "${windowId}" then
-                        select w
-                        if ${tabIndex} is not 0 then
-                            select tab ${tabIndex} of w
+            on run argv
+                set tabIdx to (item 2 of argv) as integer
+                tell application "iTerm"
+                    activate
+                    repeat with w in windows
+                        if ((id of w) as string) is (item 1 of argv) then
+                            select w
+                            if tabIdx is not 0 then
+                                select tab tabIdx of w
+                            end if
+                            exit repeat
                         end if
-                        exit repeat
-                    end if
-                end repeat
-            end tell
+                    end repeat
+                end tell
+            end run
         `;
-        return runAppleScript(script);
+        return runAppleScript(script, [windowId, parseInt(tabIndex, 10) || 0]);
     },
 
     // Set iTerm tab color via escape sequences written to session TTY
     setTabColor: async (sessionId, r, g, b) => {
-        if (!sessionId || sessionId === 'undefined') return;
-        const script = `
-            tell application "iTerm"
-                try
-                    repeat with w in windows
-                        repeat with t in tabs of w
-                            repeat with s in sessions of t
-                                if ((id of s) as string) is "${sessionId}" then
-                                    set ttyPath to tty of s
-                                    do shell script "printf '\\\\033]6;1;bg;red;brightness;${r}\\\\007\\\\033]6;1;bg;green;brightness;${g}\\\\007\\\\033]6;1;bg;blue;brightness;${b}\\\\007' > " & ttyPath
-                                    return
-                                end if
-                            end repeat
-                        end repeat
-                    end repeat
-                on error
-                end try
-            end tell
-        `;
-        return runAppleScript(script);
+        if (!sid(sessionId)) return;
+        const [R, G, B] = [r, g, b].map(v => Math.max(0, Math.min(255, parseInt(v, 10) || 0)));
+        const script = withSession(`
+            set ttyPath to tty of s
+            do shell script "printf '\\\\033]6;1;bg;red;brightness;${R}\\\\007\\\\033]6;1;bg;green;brightness;${G}\\\\007\\\\033]6;1;bg;blue;brightness;${B}\\\\007' > " & quoted form of ttyPath
+            return`);
+        return runAppleScript(script, [sid(sessionId)]);
     },
 
-    // Send raw text/escape sequences to a session (for Ctrl+C, arrow keys, etc.)
+    // Send raw text / control bytes to a session (Ctrl+C, ESC, arrows...). No Enter appended.
     sendKeys: async (sessionId, keys) => {
-        const target = (sessionId && sessionId !== 'undefined')
-            ? `
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        repeat with s in sessions of t
-                            if ((id of s) as string) is "${sessionId}" then
-                                tell s to write text "${keys}" newline NO
-                                return
-                            end if
-                        end repeat
-                    end repeat
-                end repeat
-                tell current session of current window to write text "${keys}" newline NO
-            `
-            : `tell current session of current window to write text "${keys}" newline NO`;
-
-        const script = `tell application "iTerm"\n${target}\nend tell`;
-        return runAppleScript(script);
+        const script = withSession(
+            `tell s to write text (item 2 of argv) newline NO
+            return`,
+            `tell current session of current window to write text (item 2 of argv) newline NO`
+        );
+        return runAppleScript(script, [sid(sessionId), String(keys)]);
     },
 
     getScreenSize: async () => {
@@ -272,26 +244,11 @@ const iterm = {
     },
 
     renameSession: async (sessionId, name) => {
-        if (!sessionId || sessionId === 'undefined') return;
-        const safeName = name.replace(/"/g, '\\"');
-        const script = `
-            tell application "iTerm"
-                try
-                    repeat with w in windows
-                        repeat with t in tabs of w
-                            repeat with s in sessions of t
-                                if ((id of s) as string) is "${sessionId}" then
-                                    set name of s to "${safeName}"
-                                    return "OK"
-                                end if
-                            end repeat
-                        end repeat
-                    end repeat
-                on error
-                end try
-            end tell
-        `;
-        return runAppleScript(script);
+        if (!sid(sessionId)) return;
+        const script = withSession(`
+            set name of s to (item 2 of argv)
+            return "OK"`);
+        return runAppleScript(script, [sid(sessionId), String(name)]);
     }
 };
 
